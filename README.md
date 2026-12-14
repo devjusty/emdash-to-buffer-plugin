@@ -67,4 +67,12 @@ pnpm install
 pnpm test
 pnpm validate
 pnpm build
+pnpm fallow
+```
+
+Pull requests run Fallow's changed-code audit in CI. To run that check locally
+against a base commit or branch:
+
+```bash
+FALLOW_AUDIT_BASE=<ref> pnpm fallow:audit
 ```

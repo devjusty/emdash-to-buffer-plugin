@@ -45,17 +45,13 @@
 		"lint": "biome lint .",
 		"test": "vitest run",
 		"typecheck": "tsc --noEmit",
-		"validate": "emdash-plugin validate"
+		"validate": "emdash-plugin validate",
+		"fallow": "fallow dead-code --format json --quiet",
+		"fallow:audit": "fallow audit --format json --quiet"
 	},
 	"repository": {
 		"type": "git",
 		"url": "git+https://github.com/devjusty/emdash-to-buffer-plugin.git"
-	},
-	"knip": {
-		"entry": [
-			"src/index.ts",
-			"src/plugin.ts"
-		]
 	},
 	"packageManager": "pnpm@12.29.0"
 }

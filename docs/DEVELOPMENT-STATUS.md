@@ -8,7 +8,7 @@ MVP: Emdash CMS plugin that sends published `posts` entries to Buffer, queues th
 
 ## Revision History
 
-- 1.1.2-beta.1: Regression fix for first-publish gating when `updatedAt` is later than `publishedAt`; release-prep validation also runs formatting and unused-code checks.
+- 1.1.2-beta.1: Regression fix for first-publish gating when `updatedAt` is later than `publishedAt`; release-prep validation also runs formatting and Fallow unused-code checks.
 - 1.1.1: Stable cut of first-publish-only Buffer delivery. Skip sends when EmDash re-fires `content:afterPublish` for already-live posts (`state:watchSince` watermark + delivery claim); optional `repostOnRepublish` settings toggle. Graduates `1.1.1-beta.1` / `1.1.1-beta.2`.
 - 1.1.1-beta.2: Prerelease validation of the first-publish-only gate on a live site.
 - 1.1.1-beta.1: First-publish-only default. Skip Buffer sends when EmDash re-fires `content:afterPublish` for already-live posts (observation watermark + delivery claim); optional `repostOnRepublish` settings toggle.

@@ -14,9 +14,10 @@
 - Typecheck: `pnpm typecheck`.
 - Validate plugin descriptor: `pnpm validate`.
 - Build package artifacts: `pnpm build`.
-- Run unused-code analysis: `pnpm knip`.
+- Run unused-code analysis: `pnpm fallow`.
+- Run changed-code analysis: `FALLOW_AUDIT_BASE=<ref> pnpm fallow:audit`.
 - Local development uses `pnpm dev` through `@emdash-cms/plugin-cli`.
-- CI order is version sync, `pnpm check`, `pnpm typecheck`, `pnpm test`, `pnpm validate`, `pnpm build`, then `pnpm knip`.
+- CI order is version sync, `pnpm check`, `pnpm typecheck`, `pnpm test`, `pnpm validate`, `pnpm build`, then Fallow analysis. Pull requests use `FALLOW_AUDIT_BASE=<base-sha> pnpm fallow:audit`; release validation uses `pnpm fallow`.
 
 ## Behavior Constraints
 

@@ -98,8 +98,8 @@ jobs:
       - name: Build
         run: pnpm build
 
-      - name: Knip
-        run: pnpm knip
+      - name: Fallow
+        run: pnpm fallow
 
       - name: Verify package contents
         run: |
