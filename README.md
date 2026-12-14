@@ -20,7 +20,7 @@ This plugin is under active development. It is currently only confirmed to work 
 
 ## Install
 
-Requires EmDash `>=0.30.0`.
+Requires EmDash `>=1.0.0`.
 
 ```bash
 pnpm add emdash-to-buffer-plugin
@@ -53,6 +53,13 @@ Configure plugin settings in EmDash admin (`Plugins` → `emdash-to-buffer` → 
 - Message template
 - Enable/disable switch
 - Resend-on-republish switch (off by default)
+
+## EmDash 1.x compatibility
+
+The settings page uses Block Kit structures accepted by EmDash 1.x. Channel
+and delivery-log tables include their required action IDs, empty tables render
+with a valid empty state, and channel selections are preserved when table
+actions re-render the page.
 
 ## Breaking changes in 1.1.0
 

@@ -1,6 +1,6 @@
 # Emdash to Buffer Plugin Status
 
-## Current Release: `emdash-to-buffer-plugin@1.1.2-beta.1`
+## Current Release: `emdash-to-buffer-plugin@1.1.3-beta.1`
 
 MVP: Emdash CMS plugin that sends published `posts` entries to Buffer, queues them on discovered/enabled channels, and prefers the content canonical URL with `/posts/{slug}` as fallback. Posts include title, excerpt, URL, and featured/OG image when available. Supported channels include LinkedIn, Facebook, and Google Business.
 
@@ -8,6 +8,7 @@ MVP: Emdash CMS plugin that sends published `posts` entries to Buffer, queues th
 
 ## Revision History
 
+- 1.1.3-beta.1: EmDash 1.x compatibility follow-up, including PR #2's settings-page Block Kit fix (table action IDs, preserved channel selections, and valid empty tables); exports `SendBufferUpdateArgs` and `BufferImageInspection` for external consumers, and replaces Knip with Fallow dead-code analysis and changed-code CI auditing.
 - 1.1.2-beta.1: Regression fix for first-publish gating when `updatedAt` is later than `publishedAt`; release-prep validation also runs formatting and Fallow unused-code checks.
 - 1.1.1: Stable cut of first-publish-only Buffer delivery. Skip sends when EmDash re-fires `content:afterPublish` for already-live posts (`state:watchSince` watermark + delivery claim); optional `repostOnRepublish` settings toggle. Graduates `1.1.1-beta.1` / `1.1.1-beta.2`.
 - 1.1.1-beta.2: Prerelease validation of the first-publish-only gate on a live site.
