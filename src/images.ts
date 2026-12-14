@@ -32,7 +32,7 @@ function getContentData(
 	return data ?? content;
 }
 
-interface BufferImageInspection {
+export interface BufferImageInspection {
 	url: string | null;
 	rawUrl: string | null;
 	source: string | null;

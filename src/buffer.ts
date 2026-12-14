@@ -1,6 +1,6 @@
 import type { BufferSendResult } from "./types.js";
 
-interface SendBufferUpdateArgs {
+export interface SendBufferUpdateArgs {
 	fetcher: (input: string, init?: RequestInit) => Promise<Response>;
 	accessToken: string;
 	channelId: string;
