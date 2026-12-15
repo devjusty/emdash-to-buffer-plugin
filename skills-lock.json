@@ -1,23 +1,35 @@
 {
-  "version": 1,
   "skills": {
     "building-emdash-site": {
-      "source": "emdash-cms/emdash",
-      "sourceType": "github",
+      "computedHash": "53b184fd953a4669257a2ee625dc5d1829ab3a90ea0902fb643b05b657dc3a36",
       "skillPath": "skills/building-emdash-site/SKILL.md",
-      "computedHash": "146ad49a9cab5f52cbade518218783228a99ae8dfdceedf4c5e51fcac5395d50"
+      "source": "emdash-cms/skills",
+      "sourceType": "github"
     },
     "creating-plugins": {
-      "source": "emdash-cms/emdash",
-      "sourceType": "github",
+      "computedHash": "2bbbba3a13f2984a5b8d7f0389a3d8c354de6d837e9a54f5f4c6f3f64b46d70b",
       "skillPath": "skills/creating-plugins/SKILL.md",
-      "computedHash": "b969ae7f7100ece64c7b9c5decfccb627c1c48995ce33b2fdbcc1810bc1bcd60"
+      "source": "emdash-cms/skills",
+      "sourceType": "github"
     },
     "emdash-cli": {
-      "source": "emdash-cms/emdash",
-      "sourceType": "github",
+      "computedHash": "6b99a168816b696ef750b9bd2067c03c6f439a83bb95e425e8ab732f82722f0d",
       "skillPath": "skills/emdash-cli/SKILL.md",
-      "computedHash": "3c4f234bc8297f579eab95607973b1ec74e9958b667d2825cfbe5e7d98f68c3d"
+      "source": "emdash-cms/skills",
+      "sourceType": "github"
+    },
+    "upgrading-emdash": {
+      "computedHash": "49600bfd83609a8caa40501ed511dac5c0731138bcff51eb5257281dfe3ac8fb",
+      "skillPath": "skills/upgrading-emdash/SKILL.md",
+      "source": "emdash-cms/skills",
+      "sourceType": "github"
+    },
+    "wordpress-plugin-to-emdash": {
+      "computedHash": "4fd76aa05baad0372561d8a8e80fb0bf837d6300e4b96f09e7735fabd6670b02",
+      "skillPath": "skills/wordpress-plugin-to-emdash/SKILL.md",
+      "source": "emdash-cms/skills",
+      "sourceType": "github"
     }
-  }
+  },
+  "version": 2
 }

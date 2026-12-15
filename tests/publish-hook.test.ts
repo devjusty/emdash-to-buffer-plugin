@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import {
+	deliverPost,
 	handleAfterPublish,
 	handleAfterSave,
 	pluginDefinition,
@@ -49,6 +50,8 @@ function createContext(
 			kvData.set(key, value);
 		}
 	}
+	const revisions = new Map<string, string>();
+	let revision = 0;
 
 	const fetchMock = vi.fn(
 		fetchImpl ??
@@ -72,10 +75,38 @@ function createContext(
 
 	return {
 		ctx: {
+			settings: {
+				get: async (key: string) => kvData.get(`settings:${key}`) ?? null,
+				set: async (key: string, value: unknown) => {
+					kvData.set(`settings:${key}`, value);
+				},
+			},
 			kv: {
 				get: async (key: string) => (kvData.has(key) ? kvData.get(key) : null),
 				set: async (key: string, value: unknown) => {
 					kvData.set(key, value);
+					revisions.set(key, String(++revision));
+				},
+				getVersioned: async (key: string) =>
+					kvData.has(key)
+						? {
+								value: kvData.get(key),
+								revision: revisions.get(key) ?? "initial",
+							}
+						: null,
+				compareAndSet: async (
+					key: string,
+					expected: string | null,
+					value: unknown,
+				) => {
+					const current = kvData.has(key)
+						? (revisions.get(key) ?? "initial")
+						: null;
+					if (current !== expected) return { applied: false };
+					const next = String(++revision);
+					kvData.set(key, value);
+					revisions.set(key, next);
+					return { applied: true, revision: next };
 				},
 			},
 			site: { url: "https://example.com" },
@@ -118,12 +149,26 @@ const publishedPost = {
 };
 
 describe("content:afterPublish hook", () => {
-	it("sends to all enabled channels when a post is published", async () => {
-		const { ctx, fetchMock } = createContext();
-
+	it("skips an after-publish event when the previous publication state is unknown", async () => {
+		const { ctx, fetchMock, kvData } = createContext();
 		await handleAfterPublish(
+			{ collection: "posts", content: publishedPost },
+			ctx,
+		);
+		expect(fetchMock).not.toHaveBeenCalled();
+		expect(kvData.get("state:automaticSkip:post-1")).toBe(
+			"First publication could not be confirmed",
+		);
+	});
+	it("sends to all enabled channels when a post is published", async () => {
+		const { ctx, fetchMock } = createContext({
+			"settings:messageTemplate": undefined,
+		});
+
+		await handleAfterSave(
 			{
 				collection: "posts",
+				isNew: true,
 				content: publishedPost,
 			},
 			ctx,
@@ -132,11 +177,11 @@ describe("content:afterPublish hook", () => {
 		expect(ctx.log.info).toHaveBeenCalledWith(
 			"emdash-to-buffer publish attempt",
 			expect.objectContaining({
-				hook: "content:afterPublish",
+				hook: "content:afterSave",
 				collection: "posts",
 				contentId: "post-1",
 				contentStatus: "published",
-				isNew: false,
+				isNew: true,
 			}),
 		);
 		expect(ctx.log.info).toHaveBeenCalledWith(
@@ -158,7 +203,9 @@ describe("content:afterPublish hook", () => {
 		) as {
 			variables?: { input?: { text?: string } };
 		};
-		expect(firstRequestBody.variables?.input?.text).toContain("Hello World");
+		expect(firstRequestBody.variables?.input?.text).toContain(
+			"Hello World: Excerpt",
+		);
 		expect(firstRequestBody.variables?.input?.text).toContain("Excerpt");
 		expect(firstRequestBody.variables?.input?.text).toContain(
 			"https://example.com/posts/hello-world",
@@ -168,7 +215,7 @@ describe("content:afterPublish hook", () => {
 	});
 
 	it("skips when post was already delivered (no republish after unpublish)", async () => {
-		const { ctx, fetchMock } = createContext({
+		const { ctx, fetchMock, kvData } = createContext({
 			"state:delivered:post-1": {
 				at: "2026-04-20T00:00:00.000Z",
 				hook: "content:afterPublish",
@@ -184,16 +231,10 @@ describe("content:afterPublish hook", () => {
 		);
 
 		expect(fetchMock).toHaveBeenCalledTimes(0);
-		expect(ctx.log.info).toHaveBeenCalledWith(
-			"emdash-to-buffer skipped send; not a first publish",
-			expect.objectContaining({
-				postId: "post-1",
-				reason: "already delivered",
-			}),
-		);
+		expect(kvData.get("state:delivered:post-1")).toBeTruthy();
 	});
 
-	it("sends a first publish when updatedAt is after publishedAt", async () => {
+	it("does not infer first publication from timestamp ordering", async () => {
 		const { ctx, fetchMock } = createContext({
 			"state:watchSince": "2026-04-20T00:00:00.000Z",
 		});
@@ -210,11 +251,11 @@ describe("content:afterPublish hook", () => {
 			ctx,
 		);
 
-		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect(fetchMock).toHaveBeenCalledTimes(0);
 	});
 
 	it("skips republishes of posts that went live before this install", async () => {
-		const { ctx, fetchMock, kvData } = createContext({
+		const { ctx, fetchMock, putMock } = createContext({
 			"state:watchSince": "2026-04-25T00:00:00.000Z",
 		});
 
@@ -234,40 +275,37 @@ describe("content:afterPublish hook", () => {
 		);
 
 		expect(fetchMock).toHaveBeenCalledTimes(0);
-		expect(ctx.log.info).toHaveBeenCalledWith(
-			"emdash-to-buffer skipped send; not a first publish",
+		expect(putMock).toHaveBeenCalledWith(
+			expect.any(String),
 			expect.objectContaining({
 				postId: "post-old",
-				reason: "published before this install started tracking deliveries",
+				message:
+					"Skipped automatic delivery: first publication cannot be confirmed",
 			}),
-		);
-		// Claimed so later republishes short-circuit without re-deriving the date.
-		expect(kvData.get("state:delivered:post-old")).toEqual(
-			expect.objectContaining({ hook: "content:afterPublish" }),
 		);
 	});
 
-	it("records the observation watermark on the first publish event it sees", async () => {
-		const { ctx, fetchMock, kvData } = createContext();
+	it("records an uncertain after-publish skip in history", async () => {
+		const { ctx, fetchMock, putMock } = createContext();
 
 		await handleAfterPublish(
 			{ collection: "posts", content: publishedPost },
 			ctx,
 		);
 
-		expect(fetchMock).toHaveBeenCalledTimes(2);
-		expect(typeof kvData.get("state:watchSince")).toBe("string");
+		expect(fetchMock).toHaveBeenCalledTimes(0);
+		expect(putMock).toHaveBeenCalledWith(
+			expect.any(String),
+			expect.objectContaining({
+				message:
+					"Skipped automatic delivery: first publication cannot be confirmed",
+			}),
+		);
 	});
 
 	it("keeps sending republishes when repostOnRepublish is enabled", async () => {
 		const { ctx, fetchMock } = createContext({
 			"settings:repostOnRepublish": true,
-			"state:watchSince": "2026-04-25T00:00:00.000Z",
-			"state:delivered:post-1": {
-				at: "2026-04-26T00:00:00.000Z",
-				hook: "content:afterPublish",
-				updatedAt: "2026-04-26T00:00:00.000Z",
-			},
 		});
 
 		await handleAfterPublish(
@@ -281,11 +319,6 @@ describe("content:afterPublish hook", () => {
 	it("does not resend the same revision twice when repostOnRepublish is enabled", async () => {
 		const { ctx, fetchMock } = createContext({
 			"settings:repostOnRepublish": true,
-			"state:delivered:post-1": {
-				at: publishedPost.updated_at,
-				hook: "content:afterPublish",
-				updatedAt: publishedPost.updated_at,
-			},
 		});
 
 		await handleAfterPublish(
@@ -293,20 +326,18 @@ describe("content:afterPublish hook", () => {
 			ctx,
 		);
 
-		expect(fetchMock).toHaveBeenCalledTimes(0);
-		expect(ctx.log.info).toHaveBeenCalledWith(
-			"emdash-to-buffer skipped send; not a first publish",
-			expect.objectContaining({
-				reason: "already delivered for this revision",
-			}),
+		await handleAfterPublish(
+			{ collection: "posts", content: publishedPost },
+			ctx,
 		);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
 	});
 
 	it("claims delivery so a second hook cannot double-queue", async () => {
-		const { ctx, fetchMock, kvData } = createContext();
+		const { ctx, fetchMock } = createContext();
 
-		await handleAfterPublish(
-			{ collection: "posts", content: publishedPost },
+		await handleAfterSave(
+			{ collection: "posts", isNew: true, content: publishedPost },
 			ctx,
 		);
 		await handleAfterPublish(
@@ -315,9 +346,6 @@ describe("content:afterPublish hook", () => {
 		);
 
 		expect(fetchMock).toHaveBeenCalledTimes(2);
-		expect(kvData.get("state:delivered:post-1")).toEqual(
-			expect.objectContaining({ hook: "content:afterPublish" }),
-		);
 	});
 
 	it("skips publishing when explicit enabled channels list is empty", async () => {
@@ -325,8 +353,8 @@ describe("content:afterPublish hook", () => {
 			"settings:enabledChannelIds": [],
 		});
 
-		await handleAfterPublish(
-			{ collection: "posts", content: publishedPost },
+		await handleAfterSave(
+			{ collection: "posts", isNew: true, content: publishedPost },
 			ctx,
 		);
 
@@ -345,9 +373,10 @@ describe("content:afterPublish hook", () => {
 	it("falls back to /posts/{slug} when no canonical URL is present", async () => {
 		const { ctx, fetchMock } = createContext();
 
-		await handleAfterPublish(
+		await handleAfterSave(
 			{
 				collection: "posts",
+				isNew: true,
 				content: {
 					id: "post-3",
 					slug: "hello-world",
@@ -371,9 +400,10 @@ describe("content:afterPublish hook", () => {
 	it("uses content canonical URL when present", async () => {
 		const { ctx, fetchMock } = createContext();
 
-		await handleAfterPublish(
+		await handleAfterSave(
 			{
 				collection: "posts",
+				isNew: true,
 				content: {
 					id: "post-4",
 					slug: "hello-world",
@@ -399,9 +429,10 @@ describe("content:afterPublish hook", () => {
 		const { ctx, fetchMock } = createContext();
 		ctx.site.url = "http://localhost:4321";
 
-		await handleAfterPublish(
+		await handleAfterSave(
 			{
 				collection: "posts",
+				isNew: true,
 				content: {
 					id: "post-5",
 					slug: "hello-local",
@@ -419,14 +450,23 @@ describe("content:afterPublish hook", () => {
 			variables?: { input?: { assets?: { images?: Array<{ url?: string }> } } };
 		};
 		expect(firstRequestBody.variables?.input?.assets).toBeUndefined();
+		expect(ctx.log.info).toHaveBeenCalledWith(
+			"emdash-to-buffer publish payload",
+			expect.objectContaining({ imageUrl: null }),
+		);
+		expect(ctx.log.info).toHaveBeenCalledWith(
+			"emdash-to-buffer send succeeded",
+			expect.objectContaining({ imageUrl: null }),
+		);
 	});
 
 	it("uses Buffer's new single-image asset input shape", async () => {
 		const { ctx, fetchMock } = createContext();
 
-		await handleAfterPublish(
+		await handleAfterSave(
 			{
 				collection: "posts",
+				isNew: true,
 				content: {
 					id: "post-6",
 					slug: "hello-image",
@@ -454,6 +494,18 @@ describe("content:afterPublish hook", () => {
 			image: { url: "https://cdn.example.com/featured.jpg" },
 		});
 		expect(firstRequestBody.variables?.input?.assets?.images).toBeUndefined();
+		expect(ctx.log.info).toHaveBeenCalledWith(
+			"emdash-to-buffer publish payload",
+			expect.objectContaining({
+				imageUrl: "https://cdn.example.com/featured.jpg",
+			}),
+		);
+		expect(ctx.log.info).toHaveBeenCalledWith(
+			"emdash-to-buffer send succeeded",
+			expect.objectContaining({
+				imageUrl: "https://cdn.example.com/featured.jpg",
+			}),
+		);
 	});
 
 	it("skips non-post collections", async () => {
@@ -523,8 +575,8 @@ describe("content:afterPublish hook", () => {
 		);
 		kvData.set("state:discoveredChannels", []);
 
-		await handleAfterPublish(
-			{ collection: "posts", content: publishedPost },
+		await handleAfterSave(
+			{ collection: "posts", isNew: true, content: publishedPost },
 			ctx,
 		);
 
@@ -540,9 +592,10 @@ describe("content:afterPublish hook", () => {
 			{ id: "gb-1", name: "Google Business", service: "googlebusiness" },
 		]);
 
-		await handleAfterPublish(
+		await handleAfterSave(
 			{
 				collection: "posts",
+				isNew: true,
 				content: {
 					id: "post-9",
 					slug: "social-post",
@@ -593,8 +646,8 @@ describe("content:afterPublish hook", () => {
 
 		const { ctx, putMock } = createContext(undefined, fetchImpl);
 
-		await handleAfterPublish(
-			{ collection: "posts", content: publishedPost },
+		await handleAfterSave(
+			{ collection: "posts", isNew: true, content: publishedPost },
 			ctx,
 		);
 
@@ -619,7 +672,7 @@ describe("content:afterPublish hook", () => {
 				channelId: "p2",
 				postId: "post-1",
 				postSlug: "hello-world",
-				message: "bad request",
+				message: "Buffer rejected the request",
 				code: "400",
 			}),
 		);
@@ -726,6 +779,93 @@ describe("content:afterPublish hook", () => {
 });
 
 describe("content:afterSave hook", () => {
+	it("records an uncertain Buffer response as unknown rather than failed", async () => {
+		const { ctx, putMock } = createContext(
+			{ "settings:enabledChannelIds": ["p1"] },
+			async () => {
+				throw new Error("connection lost");
+			},
+		);
+		const results = await deliverPost(ctx, publishedPost, "manual-unsent");
+		expect(results[0]?.state).toBe("unknown");
+		expect(putMock.mock.calls[0]?.[1]).toMatchObject({ status: "unknown" });
+	});
+
+	it("reports an unknown outcome when the Buffer result cannot be recorded", async () => {
+		const { ctx, putMock } = createContext({
+			"settings:enabledChannelIds": ["p1"],
+		});
+		const compareAndSet = ctx.kv.compareAndSet;
+		let calls = 0;
+		ctx.kv.compareAndSet = async (
+			key: string,
+			expected: string | null,
+			value: unknown,
+		) => {
+			calls++;
+			return calls === 2
+				? { applied: false }
+				: compareAndSet(key, expected, value);
+		};
+		const results = await deliverPost(ctx, publishedPost, "manual-unsent");
+		expect(results).toEqual([
+			{
+				channelId: "p1",
+				state: "unknown",
+				reason: "delivery result could not be recorded",
+			},
+		]);
+		expect(JSON.stringify(putMock.mock.calls)).not.toContain(
+			"Queued in Buffer",
+		);
+	});
+
+	it("allows a manual send to a definitively failed channel without resending a queued channel", async () => {
+		const fetchImpl = async (_input: string, init?: RequestInit) => {
+			const body = JSON.parse(String(init?.body));
+			if (body.variables.input.channelId === "p2")
+				return new Response("", { status: 400 });
+			return new Response(
+				JSON.stringify({ data: { createPost: { post: { id: "queued" } } } }),
+			);
+		};
+		const { ctx, fetchMock } = createContext(undefined, fetchImpl);
+		await handleAfterSave(
+			{ collection: "posts", isNew: true, content: publishedPost },
+			ctx,
+		);
+		const results = await deliverPost(ctx, publishedPost, "manual-unsent");
+		expect(results).toEqual([
+			{ channelId: "p1", state: "skipped", reason: "already queued" },
+			expect.objectContaining({ channelId: "p2", state: "failed" }),
+		]);
+		expect(fetchMock).toHaveBeenCalledTimes(3);
+		expect(
+			JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body)).variables.input
+				.channelId,
+		).toBe("p2");
+	});
+	it("queues a newly created published post with a backdated publication date", async () => {
+		const { ctx, fetchMock } = createContext();
+		await handleAfterSave(
+			{
+				collection: "posts",
+				isNew: true,
+				content: { ...publishedPost, published_at: "2020-01-01T00:00:00Z" },
+			},
+			ctx,
+		);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+	});
+	it("queues each channel at most once for concurrent initial events", async () => {
+		const { ctx, fetchMock } = createContext();
+		const event = { collection: "posts", isNew: true, content: publishedPost };
+		await Promise.all([
+			handleAfterSave(event, ctx),
+			handleAfterSave(event, ctx),
+		]);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+	});
 	it("sends for create-as-published (isNew + published)", async () => {
 		const { ctx, fetchMock } = createContext();
 

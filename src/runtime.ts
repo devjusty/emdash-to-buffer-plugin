@@ -3,44 +3,37 @@ import type {
 	ContentPublishStateChangeEvent,
 	PluginContext,
 	SandboxedPlugin,
+	SandboxedRouteContext,
 } from "emdash/plugin";
 
 import {
 	type BufferChannel,
 	discoverChannels,
+	normalizeMediaUrl,
+	type SendBufferUpdateArgs,
 	sendBufferUpdate,
 } from "./buffer.js";
+import {
+	type Claim,
+	claimDelivery,
+	finishDelivery,
+	readDeliveryStatus,
+} from "./delivery-state.js";
 import { inspectBufferImageUrl } from "./images.js";
-import { renderMessageTemplate } from "./render.js";
+import { DEFAULT_MESSAGE_TEMPLATE, renderMessageTemplate } from "./render.js";
 import type { DeliveryLogRecord } from "./types.js";
 
 type PublishHookName = "content:afterSave" | "content:afterPublish";
-
-const watchSinceKey = "state:watchSince";
+export type ChannelResult = {
+	channelId: string;
+	state: "queued" | "failed" | "unknown" | "skipped";
+	reason?: string;
+};
 
 // Block Kit requires every table to name the action its sort and "load more"
 // controls send (@emdash-cms/blocks validation: table.page_action_id).
 const CHANNELS_TABLE_PAGE_ACTION = "channels_table_page";
 const DELIVERY_LOGS_TABLE_PAGE_ACTION = "delivery_logs_table_page";
-
-/**
- * Slack applied when the watermark is first written. The publish that
- * establishes the watermark stamped `published_at` moments earlier, so the
- * watermark has to sit slightly in the past for that post to still count as a
- * first publish.
- */
-const watchSinceMarginMs = 2 * 60 * 1000;
-
-interface DeliveryClaim {
-	at: string;
-	hook: PublishHookName;
-	/** Content `updatedAt` at claim time, used to dedupe repeat republish sends. */
-	updatedAt?: string;
-}
-
-function deliveredKey(postId: string): string {
-	return `state:delivered:${postId}`;
-}
 
 interface AdminInteraction {
 	type?: string;
@@ -88,102 +81,8 @@ function pickTimestamp(
 	return null;
 }
 
-function parseTimestampMs(value: string | null): number | null {
-	if (value === null) return null;
-	const parsed = Date.parse(value);
-	return Number.isNaN(parsed) ? null : parsed;
-}
-
-function getPublishedAt(content: Record<string, unknown>): string | null {
-	return pickTimestamp(content, ["publishedAt", "published_at"]);
-}
-
 function getUpdatedAt(content: Record<string, unknown>): string | null {
 	return pickTimestamp(content, ["updatedAt", "updated_at"]);
-}
-
-function parseDeliveryClaim(
-	value: unknown,
-): { updatedAt: string | null } | null {
-	if (!value || typeof value !== "object") return null;
-	const row = value as Record<string, unknown>;
-	return {
-		updatedAt: typeof row.updatedAt === "string" ? row.updatedAt : null,
-	};
-}
-
-async function recordDeliveryClaim(
-	ctx: PluginContext,
-	postId: string,
-	hook: PublishHookName,
-	updatedAt: string | null,
-): Promise<void> {
-	if (!postId) return;
-	const claim: DeliveryClaim = { at: new Date().toISOString(), hook };
-	if (updatedAt !== null) claim.updatedAt = updatedAt;
-	await ctx.kv.set(deliveredKey(postId), claim);
-}
-
-/**
- * Timestamp from which this install started observing publishes. Written once,
- * on the first publish event the plugin sees.
- */
-async function resolveWatchSince(ctx: PluginContext): Promise<number> {
-	const stored = await ctx.kv.get<string>(watchSinceKey);
-	const storedMs = parseTimestampMs(typeof stored === "string" ? stored : null);
-	if (storedMs !== null) return storedMs;
-
-	const watchSince = Date.now() - watchSinceMarginMs;
-	await ctx.kv.set(watchSinceKey, new Date(watchSince).toISOString());
-	return watchSince;
-}
-
-/**
- * Decides whether this publish event is the post's first publish.
- *
- * EmDash re-fires `content:afterPublish` every time a live post is republished
- * and the event carries no previous state, so first-publish has to be
- * reconstructed from plugin state: the per-post delivery claim, plus the
- * observation watermark. A post whose `publishedAt` predates the watermark was
- * already live before this install could claim it.
- */
-async function evaluateDeliveryGate(
-	ctx: PluginContext,
-	content: Record<string, unknown>,
-	postId: string,
-	hook: PublishHookName,
-	watchSinceMs: number,
-): Promise<{ deliver: boolean; reason: string }> {
-	const repostOnRepublish =
-		(await ctx.kv.get<boolean>("settings:repostOnRepublish")) === true;
-	const publishedAtMs = parseTimestampMs(getPublishedAt(content));
-	const updatedAt = getUpdatedAt(content);
-	const claim = postId
-		? parseDeliveryClaim(await ctx.kv.get<unknown>(deliveredKey(postId)))
-		: null;
-
-	if (claim) {
-		if (!repostOnRepublish)
-			return { deliver: false, reason: "already delivered" };
-		if (updatedAt !== null && claim.updatedAt === updatedAt)
-			return { deliver: false, reason: "already delivered for this revision" };
-		return {
-			deliver: true,
-			reason: "republish with repostOnRepublish enabled",
-		};
-	}
-
-	if (!repostOnRepublish) {
-		if (publishedAtMs !== null && publishedAtMs < watchSinceMs) {
-			await recordDeliveryClaim(ctx, postId, hook, updatedAt);
-			return {
-				deliver: false,
-				reason: "published before this install started tracking deliveries",
-			};
-		}
-	}
-
-	return { deliver: true, reason: "first publish" };
 }
 
 async function pruneDeliveryLogs(
@@ -364,7 +263,13 @@ async function loadRecentDeliveryLogs(
 			if (!wrapped.data || typeof wrapped.data !== "object") continue;
 			const row = wrapped.data as Record<string, unknown>;
 			if (typeof row.createdAt !== "string") continue;
-			if (row.status !== "success" && row.status !== "failed") continue;
+			if (
+				row.status !== "success" &&
+				row.status !== "failed" &&
+				row.status !== "unknown" &&
+				row.status !== "skipped"
+			)
+				continue;
 			if (typeof row.postId !== "string") continue;
 			if (typeof row.postSlug !== "string") continue;
 			if (typeof row.channelId !== "string") continue;
@@ -439,7 +344,10 @@ function parseDiscoveryError(value: unknown): DiscoveryErrorState | null {
 	const row = value as Record<string, unknown>;
 	if (typeof row.message !== "string") return null;
 	if (typeof row.timestamp !== "string") return null;
-	return { message: row.message, timestamp: row.timestamp };
+	return {
+		message: "Buffer channel discovery failed. Check your token and try again.",
+		timestamp: row.timestamp,
+	};
 }
 
 async function discoverAndPersistChannels(
@@ -456,8 +364,9 @@ async function discoverAndPersistChannels(
 		await ctx.kv.set("state:discoveredAt", new Date().toISOString());
 		await ctx.kv.set("state:lastDiscoveryError", null);
 		return channels;
-	} catch (error) {
-		const message = error instanceof Error ? error.message : String(error);
+	} catch {
+		const message =
+			"Buffer channel discovery failed. Check your token and try again.";
 		await ctx.kv.set("state:lastDiscoveryError", {
 			message,
 			timestamp: new Date().toISOString(),
@@ -514,6 +423,25 @@ export async function handleAfterPublish(
 ): Promise<void> {
 	if (event.collection !== "posts") return;
 	if (!isPublished(event.content)) return;
+	if ((await ctx.settings.get<boolean>("repostOnRepublish")) !== true) {
+		if (typeof event.content.id === "string" && event.content.id) {
+			await ctx.kv.set(
+				`state:automaticSkip:${event.content.id}`,
+				"First publication could not be confirmed",
+			);
+		}
+		await appendDeliveryLog(ctx, {
+			createdAt: new Date().toISOString(),
+			status: "skipped",
+			postId: typeof event.content.id === "string" ? event.content.id : "",
+			postSlug:
+				typeof event.content.slug === "string" ? event.content.slug : "",
+			channelId: "-",
+			message:
+				"Skipped automatic delivery: first publication cannot be confirmed",
+		});
+		return;
+	}
 	await handlePublishedContent(
 		event.collection,
 		event.content,
@@ -528,9 +456,12 @@ async function handlePublishedContent(
 	content: Record<string, unknown>,
 	ctx: PluginContext,
 	hook: PublishHookName,
-	metadata: { isNew: boolean },
-): Promise<void> {
-	if (!isPublished(content)) return;
+	metadata: { isNew: boolean; mode?: "manual-unsent" | "manual-confirmed" },
+): Promise<ChannelResult[]> {
+	if (!isPublished(content))
+		return [
+			{ channelId: "-", state: "skipped", reason: "post is not published" },
+		];
 
 	const postId = typeof content.id === "string" ? content.id : "";
 	const postSlug = typeof content.slug === "string" ? content.slug : "";
@@ -539,11 +470,7 @@ async function handlePublishedContent(
 		status: typeof content.status === "string" ? content.status : null,
 	});
 
-	// Established before the settings checks below so a post published while the
-	// plugin is unconfigured still counts as a first publish once it is fixed.
-	const watchSinceMs = await resolveWatchSince(ctx);
-
-	const enabled = (await ctx.kv.get<boolean>("settings:enabled")) ?? true;
+	const enabled = (await ctx.settings.get<boolean>("enabled")) ?? true;
 	if (!enabled) {
 		await appendDeliveryLog(ctx, {
 			createdAt: new Date().toISOString(),
@@ -553,10 +480,10 @@ async function handlePublishedContent(
 			channelId: "-",
 			message: "Buffer posting is disabled in plugin settings",
 		});
-		return;
+		return [{ channelId: "-", state: "skipped", reason: "posting disabled" }];
 	}
 
-	const accessToken = await ctx.kv.get<string>("settings:accessToken");
+	const accessToken = await ctx.settings.get<string>("accessToken");
 	if (!accessToken || !ctx.http) {
 		ctx.log.warn("emdash-to-buffer skipped send due to missing settings", {
 			hasAccessToken: !!accessToken,
@@ -572,7 +499,13 @@ async function handlePublishedContent(
 				? "Missing Buffer access token in plugin settings"
 				: "Plugin HTTP access is unavailable",
 		});
-		return;
+		return [
+			{
+				channelId: "-",
+				state: "skipped",
+				reason: "missing credentials or HTTP access",
+			},
+		];
 	}
 
 	const channels = await getChannelsForPublishing(ctx, accessToken);
@@ -588,47 +521,78 @@ async function handlePublishedContent(
 			channelId: "-",
 			message: "No enabled Buffer channels found",
 		});
-		return;
+		return [
+			{ channelId: "-", state: "skipped", reason: "no enabled channels" },
+		];
 	}
 
-	// Claim before send so afterSave + afterPublish cannot double-queue, and so
-	// republishes and unpublish → republish stay quiet by default.
-	const gate = await evaluateDeliveryGate(
-		ctx,
-		content,
+	const payload = await preparePublishPayload(ctx, content, {
 		postId,
-		hook,
-		watchSinceMs,
-	);
-	if (!gate.deliver) {
-		ctx.log.info("emdash-to-buffer skipped send; not a first publish", {
+		postSlug,
+		channelCount: channels.length,
+	});
+	const results: ChannelResult[] = [];
+	const revision = getUpdatedAt(content);
+	const mode =
+		metadata.mode ??
+		(hook === "content:afterPublish" ? "republish" : "automatic");
+	// Claim each channel before sending so automatic and manual sends cannot
+	// queue the same channel concurrently.
+	for (const channel of channels) {
+		if (!postId || (mode === "republish" && !revision)) {
+			results.push({
+				channelId: channel.id,
+				state: "skipped",
+				reason: "missing post identity or revision",
+			});
+			continue;
+		}
+		const claim = await claimDelivery(
+			ctx,
 			postId,
-			hook,
-			reason: gate.reason,
-		});
-		return;
+			channel.id,
+			revision ?? "",
+			mode,
+		);
+		if (!claim.acquired) {
+			results.push({
+				channelId: channel.id,
+				state: "skipped",
+				reason: claim.reason,
+			});
+			continue;
+		}
+		results.push(
+			await sendClaimedChannel(ctx, claim, channel, {
+				...payload,
+				fetcher: ctx.http.fetch,
+				accessToken,
+				postSlug,
+			}),
+		);
 	}
-	await recordDeliveryClaim(ctx, postId, hook, getUpdatedAt(content));
+	return results;
+}
 
+async function preparePublishPayload(
+	ctx: PluginContext,
+	content: Record<string, unknown>,
+	post: { postId: string; postSlug: string; channelCount: number },
+) {
 	const messageTemplate =
-		(await ctx.kv.get<string>("settings:messageTemplate")) ??
-		"{title}\n{excerpt}\n{url}";
+		(await ctx.settings.get<string>("messageTemplate")) ??
+		DEFAULT_MESSAGE_TEMPLATE;
 	const siteUrl =
-		ctx.site.url || (await ctx.kv.get<string>("settings:siteUrl")) || null;
+		ctx.site.url || (await ctx.settings.get<string>("siteUrl")) || null;
 	const url = resolvePublishedUrl(content, siteUrl);
 	const contentData = getContentData(content);
 	const imageInspection = inspectBufferImageUrl(content, siteUrl);
-	const imageUrl = imageInspection.url;
+	const imageUrl = normalizeMediaUrl(imageInspection.url ?? undefined) ?? null;
 	const imageDebug = {
 		contentKeys: Object.keys(content),
 		dataKeys: contentData !== content ? Object.keys(contentData) : [],
-		seoKeys:
-			content.seo && typeof content.seo === "object"
-				? Object.keys(content.seo as Record<string, unknown>)
-				: contentData.seo && typeof contentData.seo === "object"
-					? Object.keys(contentData.seo as Record<string, unknown>)
-					: [],
-		pickedImageUrl: imageUrl ?? null,
+		seoKeys: objectKeys(content.seo) ?? objectKeys(contentData.seo) ?? [],
+		pickedImageUrl: imageInspection.url ?? null,
 		pickedImageSource: imageInspection.source,
 		rawImageUrl: imageInspection.rawUrl,
 		postUrl: url,
@@ -640,87 +604,135 @@ async function handlePublishedContent(
 		excerpt: typeof contentData.excerpt === "string" ? contentData.excerpt : "",
 	});
 	ctx.log.info("emdash-to-buffer publish payload", {
-		postId,
-		postSlug,
-		channelCount: channels.length,
+		...post,
 		textLength: text.length,
 		postUrl: url,
 		imageUrl,
 		imageSource: imageInspection.source,
 	});
-	for (const channel of channels) {
-		const channelId = channel.id;
-		const result = await sendBufferUpdate({
-			fetcher: ctx.http.fetch,
-			accessToken,
-			channelId,
-			channelService: channel.service,
-			postUrl: url,
-			text,
-			mediaUrl: imageUrl ?? undefined,
-			log: ctx.log,
-		});
+	return { url, imageUrl, text };
+}
 
-		if (!result.ok) {
-			await ctx.kv.set("state:lastError", {
-				timestamp: new Date().toISOString(),
-				channelId,
-				channelService: channel.service,
-				status: result.status ?? null,
-				error: result.error ?? "unknown",
-			});
-			ctx.log.error("emdash-to-buffer send failed", {
-				channelId,
-				channelService: channel.service,
-				status: result.status,
-				error: result.error,
-			});
-			await appendDeliveryLog(ctx, {
-				createdAt: new Date().toISOString(),
-				status: "failed",
-				postId,
-				postSlug,
-				channelId,
-				channelService: channel.service,
-				code:
-					typeof result.status === "number" ? String(result.status) : undefined,
-				message: result.error ?? "Unknown error",
-			});
-			continue;
-		}
+function objectKeys(value: unknown): string[] | undefined {
+	if (value && typeof value === "object") return Object.keys(value);
+}
 
-		ctx.log.info("emdash-to-buffer send succeeded", {
-			channelId,
-			channelService: channel.service,
-			status: result.status,
-			postUrl: url,
-			imageUrl,
-		});
+async function sendClaimedChannel(
+	ctx: PluginContext,
+	claim: Claim,
+	channel: BufferChannel,
+	payload: Awaited<ReturnType<typeof preparePublishPayload>> & {
+		accessToken: string;
+		fetcher: SendBufferUpdateArgs["fetcher"];
+		postSlug: string;
+	},
+): Promise<ChannelResult> {
+	const { postId, channelId } = claim.state;
+	const { accessToken, fetcher, postSlug, url, text, imageUrl } = payload;
+	const result = await sendBufferUpdate({
+		fetcher,
+		accessToken,
+		channelId,
+		channelService: channel.service,
+		postUrl: url,
+		text,
+		mediaUrl: imageUrl ?? undefined,
+		log: ctx.log,
+	});
+	const state = result.ok ? "queued" : (result.outcome ?? "unknown");
+	const error = result.ok ? undefined : result.error;
+	const recorded = await finishDelivery(ctx, claim, {
+		state,
+		...(error ? { error } : {}),
+	});
+	if (!recorded) {
 		await appendDeliveryLog(ctx, {
 			createdAt: new Date().toISOString(),
-			status: "success",
+			status: "unknown",
 			postId,
 			postSlug,
 			channelId,
 			channelService: channel.service,
-			code:
-				typeof result.status === "number" ? String(result.status) : undefined,
-			message: "Queued in Buffer",
+			message:
+				"Delivery outcome could not be recorded; check Buffer before retrying",
 		});
+		return {
+			channelId,
+			state: "unknown",
+			reason: "delivery result could not be recorded",
+		};
 	}
+
+	const code =
+		typeof result.status === "number" ? String(result.status) : undefined;
+	const logFields = {
+		postId,
+		postSlug,
+		channelId,
+		channelService: channel.service,
+		code,
+	};
+	if (!result.ok) {
+		await ctx.kv.set("state:lastError", {
+			timestamp: new Date().toISOString(),
+			channelId,
+			channelService: channel.service,
+			status: result.status ?? null,
+			error: result.error ?? "unknown",
+		});
+		ctx.log.error("emdash-to-buffer send failed", {
+			channelId,
+			channelService: channel.service,
+			status: result.status,
+			error: result.error,
+		});
+		await appendDeliveryLog(ctx, {
+			createdAt: new Date().toISOString(),
+			...logFields,
+			status: state === "failed" ? "failed" : "unknown",
+			message: result.error ?? "Unknown error",
+		});
+		return { channelId, state, reason: result.error };
+	}
+
+	ctx.log.info("emdash-to-buffer send succeeded", {
+		channelId,
+		channelService: channel.service,
+		status: result.status,
+		postUrl: url,
+		imageUrl,
+	});
+	await appendDeliveryLog(ctx, {
+		createdAt: new Date().toISOString(),
+		status: "success",
+		...logFields,
+		message: "Queued in Buffer",
+	});
+	return { channelId, state };
+}
+
+export async function deliverPost(
+	ctx: PluginContext,
+	content: Record<string, unknown>,
+	mode: "manual-unsent" | "manual-confirmed",
+): Promise<ChannelResult[]> {
+	return handlePublishedContent("posts", content, ctx, "content:afterSave", {
+		isNew: false,
+		mode,
+	});
 }
 
 async function buildSettingsPage(
 	ctx: PluginContext,
 	options?: { refresh?: boolean },
 ) {
-	const accessToken = await ctx.kv.get<string>("settings:accessToken");
+	const accessToken = await ctx.settings.get<string>("accessToken");
 	const messageTemplate =
-		(await ctx.kv.get<string>("settings:messageTemplate")) ??
-		"{title}\n{excerpt}\n{url}";
-	const enabled = (await ctx.kv.get<boolean>("settings:enabled")) ?? true;
+		(await ctx.settings.get<string>("messageTemplate")) ??
+		DEFAULT_MESSAGE_TEMPLATE;
+	const enabled = (await ctx.settings.get<boolean>("enabled")) ?? true;
 	const repostOnRepublish =
-		(await ctx.kv.get<boolean>("settings:repostOnRepublish")) === true;
+		(await ctx.settings.get<boolean>("repostOnRepublish")) === true;
 	const savedEnabledChannelIds = normalizeEnabledChannelIds(
 		await ctx.kv.get<unknown>("settings:enabledChannelIds"),
 	);
@@ -888,6 +900,20 @@ async function buildSettingsPage(
 	};
 }
 
+function getTokenSaveErrorCode(error: unknown): string {
+	if (typeof error !== "object" || error === null || !("code" in error))
+		return "unknown";
+	switch (error.code) {
+		case "PLUGIN_SETTING_ENCRYPTION_KEY_MISSING":
+		case "PLUGIN_SETTING_ENCRYPTION_KEY_UNKNOWN":
+		case "PLUGIN_SETTING_ENCRYPTION_FAILED":
+		case "PLUGIN_SETTING_DECRYPTION_FAILED":
+			return error.code;
+		default:
+			return "unknown";
+	}
+}
+
 async function saveSettings(
 	ctx: PluginContext,
 	values: Record<string, unknown>,
@@ -903,20 +929,34 @@ async function saveSettings(
 	const messageTemplate =
 		typeof values.messageTemplate === "string"
 			? values.messageTemplate
-			: "{title}\n{excerpt}\n{url}";
+			: DEFAULT_MESSAGE_TEMPLATE;
 	const enabled = typeof values.enabled === "boolean" ? values.enabled : true;
 	const repostOnRepublish = values.repostOnRepublish === true;
 
 	if (accessToken.length > 0) {
-		await ctx.kv.set("settings:accessToken", accessToken);
+		try {
+			await ctx.settings.set("accessToken", accessToken);
+		} catch (error) {
+			ctx.log.error("emdash-to-buffer token save failed", {
+				code: getTokenSaveErrorCode(error),
+			});
+			return {
+				...(await buildSettingsPage(ctx)),
+				toast: {
+					type: "error",
+					message:
+						"Could not save the token. Check the server logs and try again.",
+				},
+			};
+		}
 	}
 
 	if (hasChannelField) {
 		await ctx.kv.set("settings:enabledChannelIds", enabledChannelIds);
 	}
-	await ctx.kv.set("settings:messageTemplate", messageTemplate);
-	await ctx.kv.set("settings:enabled", enabled);
-	await ctx.kv.set("settings:repostOnRepublish", repostOnRepublish);
+	await ctx.settings.set("messageTemplate", messageTemplate);
+	await ctx.settings.set("enabled", enabled);
+	await ctx.settings.set("repostOnRepublish", repostOnRepublish);
 
 	return {
 		...(await buildSettingsPage(ctx)),
@@ -936,7 +976,7 @@ async function handleAdminInteraction(
 		interaction?.type === "block_action" &&
 		interaction.action_id === "discover_channels"
 	) {
-		const accessToken = await ctx.kv.get<string>("settings:accessToken");
+		const accessToken = await ctx.settings.get<string>("accessToken");
 		if (!accessToken || !ctx.http) {
 			return {
 				...(await buildSettingsPage(ctx)),
@@ -998,6 +1038,134 @@ async function handleAdminInteraction(
 	return { blocks: [] };
 }
 
+type DeliveryStatuses = Awaited<ReturnType<typeof readDeliveryStatus>>;
+
+function summarizeDelivery(statuses: DeliveryStatuses): string {
+	if (
+		statuses.some(({ state }) => state === "unknown" || state === "in_flight")
+	)
+		return "Outcome unknown";
+	const queued = statuses.filter(({ state }) => state === "queued").length;
+	if (queued > 0)
+		return queued === statuses.length ? "Queued in Buffer" : "Partially queued";
+	return statuses.some(({ state }) => state === "failed")
+		? "Failed"
+		: "Not sent";
+}
+
+function editorDeliveryAvailability(
+	published: boolean,
+	enabled: boolean,
+	token: string | undefined | null,
+	channelCount: number,
+): string | undefined {
+	if (!published) return "Publish this post before sending to Buffer.";
+	if (!enabled) return "Buffer posting is disabled in plugin settings.";
+	if (!token) return "Add a Buffer access token in plugin settings.";
+	if (channelCount === 0) return "No enabled Buffer channels found.";
+}
+
+function classifyEditorTargets(
+	statuses: DeliveryStatuses,
+	channels: { name?: string }[],
+) {
+	const normalTargets: string[] = [];
+	const resendTargets: string[] = [];
+	for (const [index, status] of statuses.entries()) {
+		const name = channels[index]?.name ?? status.channelId;
+		switch (status.state) {
+			case "unsent":
+				normalTargets.push(name);
+				break;
+			case "queued":
+			case "unknown":
+				resendTargets.push(name);
+				break;
+			case "failed":
+				(status.previouslyQueued ? resendTargets : normalTargets).push(name);
+				break;
+		}
+	}
+	return { normalTargets, resendTargets };
+}
+
+function renderEditorSendControls(
+	statuses: DeliveryStatuses,
+	channels: BufferChannel[],
+) {
+	const { normalTargets, resendTargets } = classifyEditorTargets(
+		statuses,
+		channels,
+	);
+	const blocks = [
+		{
+			type: "section" as const,
+			text: `Normal send targets: ${normalTargets.join(", ") || "none"}`,
+		},
+		{
+			type: "section" as const,
+			text: `Confirmed resend targets: ${resendTargets.join(", ") || "none"}`,
+		},
+	];
+	const elements = [];
+	if (normalTargets.length) {
+		elements.push({
+			type: "button" as const,
+			action_id: "send_unsent",
+			label: "Send unsent channels",
+			style: "primary" as const,
+		});
+	}
+	if (resendTargets.length) {
+		elements.push({
+			type: "button" as const,
+			action_id: "resend_confirmed",
+			label: "Resend or retry",
+			confirm: {
+				title: "Resend to Buffer?",
+				text: "This may create duplicate posts, including for outcomes that are unknown.",
+				confirm: "Resend",
+				deny: "Cancel",
+			},
+		});
+	}
+	return elements.length
+		? [...blocks, { type: "actions" as const, elements }]
+		: blocks;
+}
+
+async function sendFromEditor(
+	ctx: PluginContext,
+	post: { status: string },
+	input: AdminInteraction | null,
+) {
+	if (post.status !== "published" || input?.type !== "block_action") return;
+	switch (input.action_id) {
+		case "send_unsent":
+			await deliverPost(ctx, { ...post }, "manual-unsent");
+			break;
+		case "resend_confirmed":
+			await deliverPost(ctx, { ...post }, "manual-confirmed");
+			break;
+	}
+}
+
+function editorStatusFields(
+	statuses: DeliveryStatuses,
+	channels: BufferChannel[],
+) {
+	return statuses.map((status, index) => ({
+		label: channels[index]?.name ?? status.channelId,
+		value: [
+			status.state,
+			"timestamp" in status ? status.timestamp : null,
+			"error" in status ? status.error : null,
+		]
+			.filter(Boolean)
+			.join(" · "),
+	}));
+}
+
 export const pluginDefinition = {
 	hooks: {
 		"content:afterSave": {
@@ -1010,6 +1178,69 @@ export const pluginDefinition = {
 		},
 	},
 	routes: {
+		"editor/buffer": {
+			permission: "content:edit_own",
+			handler: async (routeCtx: SandboxedRouteContext, ctx: PluginContext) => {
+				const entry = routeCtx.ui?.entry;
+				if (
+					routeCtx.ui?.surface !== "content-editor-panel" ||
+					entry?.collection !== "posts"
+				) {
+					return { blocks: [] };
+				}
+				const post = await ctx.content?.get("posts", entry.id);
+				if (!post)
+					return { blocks: [{ type: "section", text: "Post not found." }] };
+				const title =
+					typeof post.data.title === "string" ? post.data.title : post.slug;
+				await sendFromEditor(
+					ctx,
+					post,
+					routeCtx.input as AdminInteraction | null,
+				);
+				const token = await ctx.settings.get<string>("accessToken");
+				const enabled = (await ctx.settings.get<boolean>("enabled")) ?? true;
+				const channels = token
+					? await getChannelsForPublishing(ctx, token)
+					: [];
+				const statuses = await readDeliveryStatus(
+					ctx,
+					entry.id,
+					channels.map((channel) => channel.id),
+				);
+				const skip = await ctx.kv.get<string>(
+					`state:automaticSkip:${entry.id}`,
+				);
+				const unavailable = editorDeliveryAvailability(
+					post.status === "published",
+					enabled,
+					token,
+					channels.length,
+				);
+				const fields = editorStatusFields(statuses, channels);
+				return {
+					blocks: [
+						{ type: "header", text: title || "Buffer delivery" },
+						{
+							type: "section",
+							text: unavailable ?? summarizeDelivery(statuses),
+						},
+						...(skip
+							? [
+									{
+										type: "section",
+										text: `Automatic delivery skipped: ${skip}`,
+									},
+								]
+							: []),
+						...(fields.length ? [{ type: "fields", fields }] : []),
+						...(unavailable
+							? []
+							: renderEditorSendControls(statuses, channels)),
+					],
+				};
+			},
+		},
 		admin: {
 			handler: async (routeCtx: { input: unknown }, ctx: PluginContext) => {
 				const interaction = (routeCtx.input as AdminInteraction | null) ?? null;

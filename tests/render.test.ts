@@ -12,4 +12,14 @@ describe("renderMessageTemplate", () => {
 
 		expect(rendered).toBe("Hello https://example.com/posts/hello World");
 	});
+
+	it("omits the default separator when the excerpt is empty", () => {
+		expect(
+			renderMessageTemplate("{title}: {excerpt}\n{url}", {
+				title: "Hello",
+				excerpt: "",
+				url: "https://example.com/hello",
+			}),
+		).toBe("Hello https://example.com/hello");
+	});
 });

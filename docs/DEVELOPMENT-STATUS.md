@@ -1,6 +1,6 @@
 # Emdash to Buffer Plugin Status
 
-## Current Release: `emdash-to-buffer-plugin@1.1.2-beta.1`
+## Current Release: `emdash-to-buffer-plugin@1.1.3-beta.1`
 
 MVP: Emdash CMS plugin that sends published `posts` entries to Buffer, queues them on discovered/enabled channels, and prefers the content canonical URL with `/posts/{slug}` as fallback. Posts include title, excerpt, URL, and featured/OG image when available. Supported channels include LinkedIn, Facebook, and Google Business.
 
@@ -8,7 +8,8 @@ MVP: Emdash CMS plugin that sends published `posts` entries to Buffer, queues th
 
 ## Revision History
 
-- 1.1.2-beta.1: Regression fix for first-publish gating when `updatedAt` is later than `publishedAt`; release-prep validation also runs formatting and unused-code checks.
+- 1.1.3-beta.1: Adds saved-post delivery controls, per-channel claims and outcomes, confirmed resend, and encrypted token settings. Automatic delivery now fails closed when first publication cannot be established. Requires EmDash 1.7.1 or newer.
+- 1.1.2-beta.1: Regression fix for first-publish gating when `updatedAt` is later than `publishedAt`; release-prep validation also runs formatting and Fallow unused-code checks.
 - 1.1.1: Stable cut of first-publish-only Buffer delivery. Skip sends when EmDash re-fires `content:afterPublish` for already-live posts (`state:watchSince` watermark + delivery claim); optional `repostOnRepublish` settings toggle. Graduates `1.1.1-beta.1` / `1.1.1-beta.2`.
 - 1.1.1-beta.2: Prerelease validation of the first-publish-only gate on a live site.
 - 1.1.1-beta.1: First-publish-only default. Skip Buffer sends when EmDash re-fires `content:afterPublish` for already-live posts (observation watermark + delivery claim); optional `repostOnRepublish` settings toggle.
@@ -32,11 +33,11 @@ MVP: Emdash CMS plugin that sends published `posts` entries to Buffer, queues th
 
 Working:
 
-- Successfully sends posts to linked Buffer channels on first publish.
-- Delivery claim (`state:delivered:{postId}`) prevents double-queue and republish-after-unpublish.
-- Observation watermark (`state:watchSince`) keeps republishes of posts that were already live at install time from sending. EmDash re-fires `content:afterPublish` on every republish and the event carries no previous publish state, so posts that predate the watermark are claimed and skipped instead of queued.
-- `settings:repostOnRepublish` (default off) opts into a new Buffer update per republish, deduped per revision via the claim's `updatedAt`.
-- Delivery logs capture success/failure with channel, code, and message.
+- Automatically sends posts created in the published state; publish events without reliable previous-state evidence are skipped by default.
+- Atomic per-channel claims prevent simultaneous automatic and manual sends. Existing post-level claims remain authoritative where channel evidence is absent.
+- The republish setting (default off) opts into delivery on publish events, deduplicated per revision.
+- Saved-post controls show per-channel outcomes and offer normal send or confirmed resend.
+- Delivery logs capture queued, failed, skipped, and unknown outcomes; clearing them preserves claims.
 - Settings page shows discovered channels with on/off toggles.
 - Channel discovery is automatic once the Buffer token is saved.
 - Canonical URL is preferred; `/posts/{slug}` is the fallback.
@@ -50,8 +51,9 @@ Working:
 
 Current Issues:
 
-- Beta risk: a post-level delivery claim can prevent retrying an individual channel after a partial delivery failure.
-- Beta risk: retrying `createPost` after an ambiguous network failure can queue a duplicate if Buffer processed the request before the response was lost.
+- An unknown outcome may already have been accepted by Buffer; confirmed resend can create a duplicate.
+- Interrupted in-flight claims are not automatically reclaimed and require operator intervention.
+- Rolling back to an older plugin version loses per-channel deduplication guarantees.
 - Follow-up: `ctx.url()` / `trailingSlash` alignment.
 - Marketplace publish needs confirmation that `publisher` DID in `emdash-plugin.jsonc` matches Atmosphere publisher identity.
 
@@ -60,9 +62,23 @@ Current Issues:
 Debugging:
 
 - Publish attempts log `hook`, `collection`, `contentId`, `contentStatus`, and `isNew`.
-- Skipped sends log `emdash-to-buffer skipped send; not a first publish` with a `reason` (`already delivered`, `already delivered for this revision`, or `published before this install started tracking deliveries`).
+- The saved-post panel displays the reason when automatic delivery was skipped because first publication could not be confirmed.
 - Image extraction logs `contentKeys`, `dataKeys`, `seoKeys`, `pickedImageUrl`, and the resolved post URL.
 - Delivery log retention is capped at 200 rows.
+
+### Running host tests on Linux
+
+Use `pnpm test:host` for the Workerd integration suite. If D1 migrations exhaust the 30-second test timeout on a disk-backed `/tmp`, run with a temporary directory on `/dev/shm`:
+
+```sh
+(
+  dir=$(mktemp -d /dev/shm/buffer-host.XXXXXXXX) || exit 1
+  trap 'rmdir "$dir"' EXIT
+  TMPDIR="$dir" pnpm test:host
+)
+```
+
+In the reproduced timeout, Workerd was waiting on ext4 journal commits during migrations, before the editor route ran. With the temporary database on `/dev/shm`, all 11 host tests passed on three consecutive runs.
 
 ---
 

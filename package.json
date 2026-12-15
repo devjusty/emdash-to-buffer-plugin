@@ -1,6 +1,6 @@
 {
 	"name": "emdash-to-buffer-plugin",
-	"version": "1.1.2-beta.1",
+	"version": "1.1.3-beta.1",
 	"description": "Send newly published EmDash posts to Buffer queue",
 	"type": "module",
 	"main": "dist/index.mjs",
@@ -25,14 +25,15 @@
 	"author": "Justin Thompson",
 	"license": "MIT",
 	"peerDependencies": {
-		"emdash": ">=0.30.0"
+		"emdash": ">=1.7.1"
 	},
 	"devDependencies": {
 		"@biomejs/biome": "^2.5.6",
-		"@emdash-cms/plugin-cli": "0.8.0",
+		"@emdash-cms/plugin-cli": "0.13.9",
+		"@emdash-cms/plugin-test": "0.2.15",
 		"@types/node": "^24.10.0",
-		"emdash": "^0.31.1",
-		"knip": "^6.6.0",
+		"emdash": "^1.7.1",
+		"fallow": "^3.57.0",
 		"typescript": "^5.9.3",
 		"vitest": "^4.0.18"
 	},
@@ -42,21 +43,17 @@
 		"check:fix": "biome check --write .",
 		"dev": "emdash-plugin dev",
 		"format": "biome format --write .",
-		"knip": "knip",
 		"lint": "biome lint .",
 		"test": "vitest run",
+		"test:host": "vitest run --config vitest.host.config.ts",
 		"typecheck": "tsc --noEmit",
-		"validate": "emdash-plugin validate"
+		"validate": "emdash-plugin validate",
+		"fallow": "fallow dead-code --format json --quiet",
+		"fallow:audit": "fallow audit --format json --quiet"
 	},
 	"repository": {
 		"type": "git",
 		"url": "git+https://github.com/devjusty/emdash-to-buffer-plugin.git"
 	},
-	"knip": {
-		"entry": [
-			"src/index.ts",
-			"src/plugin.ts"
-		]
-	},
-	"packageManager": "pnpm@11.20.0+sha512.9a6f330a95b66446ea088faf1521405a8a01f07fde7124cc9958dfed52d4bb436737e65b08f85f37b46fcba375092558ac51262b816844b22f63406ed166bfee"
+	"packageManager": "pnpm@12.29.0"
 }

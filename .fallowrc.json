@@ -1,15 +1,8 @@
 {
   "$schema": "https://raw.githubusercontent.com/fallow-rs/fallow/main/schema.json",
-  "entry": [
-    "src/index.ts",
-    "src/plugin.ts"
-  ],
   "ignorePatterns": [
     "**/.agents/**",
     "**/.claude/**"
-  ],
-  "ignoreDependencies": [
-    "@types/node"
   ],
   "ignoreExportsUsedInFile": true,
   "duplicates": {

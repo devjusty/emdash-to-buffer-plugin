@@ -1,6 +1,6 @@
 import type { BufferSendResult } from "./types.js";
 
-interface SendBufferUpdateArgs {
+export interface SendBufferUpdateArgs {
 	fetcher: (input: string, init?: RequestInit) => Promise<Response>;
 	accessToken: string;
 	channelId: string;
@@ -58,12 +58,6 @@ function isRetryableGraphQLError(
 	);
 }
 
-function sleep(ms: number): Promise<void> {
-	return new Promise((resolve) => {
-		setTimeout(resolve, ms);
-	});
-}
-
 function buildChannelMetadata(
 	service: string | undefined,
 	postUrl: string | undefined,
@@ -89,7 +83,9 @@ function buildChannelMetadata(
 	return undefined;
 }
 
-function normalizeMediaUrl(mediaUrl: string | undefined): string | undefined {
+export function normalizeMediaUrl(
+	mediaUrl: string | undefined,
+): string | undefined {
 	if (!mediaUrl) return undefined;
 
 	try {
@@ -271,8 +267,6 @@ export async function discoverChannelIds(args: {
 export async function sendBufferUpdate(
 	args: SendBufferUpdateArgs,
 ): Promise<BufferSendResult> {
-	const maxAttempts = args.maxAttempts ?? 3;
-	const baseDelayMs = args.baseDelayMs ?? 500;
 	const mediaUrl = normalizeMediaUrl(args.mediaUrl);
 	const mutation = `
 		mutation CreatePost($input: CreatePostInput!) {
@@ -290,53 +284,64 @@ export async function sendBufferUpdate(
 		}
 	`;
 
-	for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-		const metadata = buildChannelMetadata(args.channelService, args.postUrl);
-		const result = await fetchGraphQL<{
-			createPost?:
-				| { post?: { id?: string; status?: string }; message?: never }
-				| { message?: string; post?: never };
-		}>({
-			fetcher: args.fetcher,
-			accessToken: args.accessToken,
-			query: mutation,
-			variables: {
-				input: {
-					text: args.text,
-					channelId: args.channelId,
-					schedulingType: "automatic",
-					mode: "addToQueue",
-					...(metadata ? { metadata } : {}),
-					...(mediaUrl ? { assets: { image: { url: mediaUrl } } } : {}),
-				},
+	const metadata = buildChannelMetadata(args.channelService, args.postUrl);
+	const result = await fetchGraphQL<{
+		createPost?:
+			| { post?: { id?: string; status?: string }; message?: never }
+			| { message?: string; post?: never };
+	}>({
+		fetcher: args.fetcher,
+		accessToken: args.accessToken,
+		query: mutation,
+		variables: {
+			input: {
+				text: args.text,
+				channelId: args.channelId,
+				schedulingType: "automatic",
+				mode: "addToQueue",
+				...(metadata ? { metadata } : {}),
+				...(mediaUrl ? { assets: { image: { url: mediaUrl } } } : {}),
 			},
-		});
+		},
+	});
 
-		if (result.ok) {
-			const createPost = result.data.createPost;
-			if (!createPost) {
-				return { ok: false, status: 200, error: "Missing createPost response" };
-			}
-			if ("message" in createPost && createPost.message) {
-				return { ok: false, error: createPost.message };
-			}
-
-			return { ok: true, status: 200 };
+	if (result.ok) {
+		const createPost = result.data.createPost;
+		if (!createPost) {
+			return {
+				ok: false,
+				outcome: "unknown",
+				status: 200,
+				error: "Missing createPost response",
+			};
+		}
+		if ("message" in createPost && createPost.message) {
+			return {
+				ok: false,
+				outcome: "failed",
+				error: "Buffer rejected the post",
+			};
 		}
 
-		if (!result.retryable || attempt === maxAttempts) {
-			return { ok: false, status: result.status, error: result.error };
-		}
-
-		const jitter = Math.floor(Math.random() * 100);
-		const delay = baseDelayMs * 2 ** (attempt - 1) + jitter;
-		args.log.warn("Retrying Buffer update", {
-			attempt,
-			status: result.status,
-			channelId: args.channelId,
-		});
-		await sleep(delay);
+		if (createPost.post?.id) return { ok: true, status: 200 };
+		return {
+			ok: false,
+			outcome: "unknown",
+			error: "Buffer did not confirm the post",
+		};
 	}
 
-	return { ok: false, error: "unreachable" };
+	const rejected =
+		result.status !== undefined &&
+		result.status >= 400 &&
+		result.status < 500 &&
+		result.status !== 408;
+	return {
+		ok: false,
+		outcome: rejected ? "failed" : "unknown",
+		status: result.status,
+		error: rejected
+			? "Buffer rejected the request"
+			: "Buffer did not confirm whether the post was queued",
+	};
 }
