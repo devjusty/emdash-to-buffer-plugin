@@ -126,6 +126,45 @@ describe("delivery state", () => {
 		).toBe(false);
 	});
 
+	it.each(["unknown outcome", "legacy claim"])(
+		"still requires confirmation after a rejected resend of a channel with an earlier %s",
+		async (history) => {
+			const { ctx, kv } = context();
+			if (history === "legacy claim") {
+				await kv.set("state:delivered:post", { at: "2026-01-01" });
+			} else {
+				const first = await claimDelivery(
+					ctx,
+					"post",
+					"channel",
+					"rev",
+					"automatic",
+				);
+				if (!first.acquired) throw new Error("claim not acquired");
+				await finishDelivery(ctx, first, { state: "unknown" });
+			}
+
+			const resend = await claimDelivery(
+				ctx,
+				"post",
+				"channel",
+				"rev",
+				"manual-confirmed",
+			);
+			if (!resend.acquired) throw new Error("resend not acquired");
+			await finishDelivery(ctx, resend, { state: "failed" });
+
+			expect(
+				(await claimDelivery(ctx, "post", "channel", "rev", "manual-unsent"))
+					.acquired,
+			).toBe(false);
+			expect(
+				(await claimDelivery(ctx, "post", "channel", "rev", "manual-confirmed"))
+					.acquired,
+			).toBe(true);
+		},
+	);
+
 	it("does not retry a failed republish for the same revision automatically", async () => {
 		const { ctx } = context();
 		const first = await claimDelivery(

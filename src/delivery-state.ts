@@ -38,8 +38,11 @@ export async function claimDelivery(
 		attemptId: crypto.randomUUID(),
 		state: "in_flight",
 		timestamp: new Date().toISOString(),
+		// An accepted confirmed resend already has potentially queued history.
 		previouslyQueued:
-			previous?.previouslyQueued || previous?.state === "queued",
+			mode === "manual-confirmed" ||
+			previous?.previouslyQueued ||
+			previous?.state === "queued",
 	};
 	const result = await ctx.kv.compareAndSet(
 		key,
