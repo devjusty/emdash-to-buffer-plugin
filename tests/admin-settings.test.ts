@@ -46,6 +46,12 @@ function createContext(initial: Array<[string, unknown]> = []) {
 
 	return {
 		ctx: {
+			settings: {
+				get: async (key: string) => kvData.get(`settings:${key}`) ?? null,
+				set: async (key: string, value: unknown) => {
+					kvData.set(`settings:${key}`, value);
+				},
+			},
 			kv: {
 				get: async (key: string) => (kvData.has(key) ? kvData.get(key) : null),
 				set: async (key: string, value: unknown) => {
@@ -61,6 +67,69 @@ function createContext(initial: Array<[string, unknown]> = []) {
 }
 
 describe("admin settings route", () => {
+	it.each([
+		[
+			"PLUGIN_SETTING_ENCRYPTION_KEY_MISSING",
+			"PLUGIN_SETTING_ENCRYPTION_KEY_MISSING",
+		],
+		["secret-token", "unknown"],
+	])(
+		"reports token-save failures without exposing secrets (%s)",
+		async (code, expected) => {
+			const { ctx, kvData } = createContext();
+			ctx.settings.set = vi.fn(async () => {
+				throw Object.assign(new Error("secret-token private details"), {
+					code,
+				});
+			});
+			const response = await pluginDefinition.routes.admin.handler(
+				{
+					input: {
+						type: "form_submit",
+						action_id: "save_settings",
+						values: { accessToken: "secret-token" },
+					},
+				},
+				ctx,
+			);
+			expect(response).toMatchObject({
+				toast: {
+					type: "error",
+					message:
+						"Could not save the token. Check the server logs and try again.",
+				},
+			});
+			expect(ctx.log.error).toHaveBeenCalledWith(
+				"emdash-to-buffer token save failed",
+				{ code: expected },
+			);
+			expect(
+				JSON.stringify([response, ctx.log.error.mock.calls]),
+			).not.toContain("secret-token");
+			expect(kvData.has("settings:accessToken")).toBe(false);
+		},
+	);
+
+	it("does not expose Buffer discovery response bodies in settings or logs", async () => {
+		const { ctx, fetchMock, kvData } = createContext([
+			["settings:accessToken", "secret-token"],
+		]);
+		fetchMock.mockResolvedValueOnce(
+			new Response("secret-token private details", { status: 403 }),
+		);
+		const response = await pluginDefinition.routes.admin.handler(
+			{ input: { type: "page_load", page: "/settings" } },
+			ctx,
+		);
+		expect(JSON.stringify(response)).not.toContain("secret-token");
+		expect(
+			JSON.stringify(kvData.get("state:lastDiscoveryError")),
+		).not.toContain("private details");
+		expect(JSON.stringify(ctx.log.error.mock.calls)).not.toContain(
+			"secret-token",
+		);
+	});
+
 	it("loads settings page with discovered channel table and toggles", async () => {
 		const { ctx } = createContext([
 			["settings:accessToken", "token"],

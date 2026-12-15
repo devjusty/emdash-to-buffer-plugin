@@ -28,8 +28,35 @@
 	},
 
 	"admin": {
+		"settingsSchema": {
+			"accessToken": { "type": "secret", "label": "Buffer access token" },
+			"enabled": {
+				"type": "boolean",
+				"label": "Enable Buffer posting",
+				"default": true
+			},
+			"repostOnRepublish": {
+				"type": "boolean",
+				"label": "Send again on republish",
+				"default": false
+			},
+			"messageTemplate": {
+				"type": "string",
+				"label": "Message template",
+				"multiline": true
+			},
+			"siteUrl": { "type": "url", "label": "Site URL" }
+		},
 		"pages": [
 			{ "path": "/settings", "label": "Buffer Settings", "icon": "gear" }
+		],
+		"editorPanels": [
+			{
+				"id": "buffer",
+				"title": "Buffer delivery",
+				"route": "editor/buffer",
+				"collections": ["posts"]
+			}
 		]
 	}
 }

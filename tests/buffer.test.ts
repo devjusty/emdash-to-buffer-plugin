@@ -1,10 +1,33 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
 	discoverChannelIds,
 	discoverChannels,
 	isRetryableBufferStatus,
+	sendBufferUpdate,
 } from "../src/buffer.js";
+
+describe("sendBufferUpdate", () => {
+	it.each(["network", "server"])(
+		"does not retry an ambiguous %s failure",
+		async (failure) => {
+			const fetcher = vi.fn(async () => {
+				if (failure === "network") throw new Error("response lost");
+				return new Response("unavailable", { status: 503 });
+			});
+			const result = await sendBufferUpdate({
+				fetcher,
+				accessToken: "token",
+				channelId: "one",
+				text: "test",
+				baseDelayMs: 0,
+				log: { warn: () => {} },
+			});
+			expect(fetcher).toHaveBeenCalledTimes(1);
+			expect(result).toMatchObject({ ok: false, outcome: "unknown" });
+		},
+	);
+});
 
 describe("isRetryableBufferStatus", () => {
 	it("retries for 429 and 5xx", () => {
